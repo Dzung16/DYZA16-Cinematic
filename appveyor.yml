@@ -1,4 +1,4 @@
-version: 2.0.{build}
+version: 2.2.{build}
 image: Visual Studio 2022
 branches:
   only:
@@ -9,7 +9,7 @@ build_script:
   - ps: New-Item -ItemType Directory -Force dist/scripts | Out-Null
   - ps: Copy-Item Cinematic/bin/Release/net48/Dyza16Cinematic.dll dist/scripts/
   - ps: Copy-Item Cinematic/scripts/Dyza16Cinematic.ini dist/scripts/
-  - ps: Compress-Archive -Path dist/scripts -DestinationPath DYZA16-Cinematic-V2-Mobile-DLL.zip -Force
+  - ps: Compress-Archive -Path dist/scripts -DestinationPath DYZA16-Cinematic-V2.2-Mobile-DLL.zip -Force
 artifacts:
-  - path: DYZA16-Cinematic-V2-Mobile-DLL.zip
+  - path: DYZA16-Cinematic-V2.2-Mobile-DLL.zip
     name: Cinematic-Mobile
