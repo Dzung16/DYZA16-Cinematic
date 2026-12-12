@@ -47,9 +47,9 @@ public sealed class Dyza16Cinematic : Script
         smoothing = Clamp(s.GetValue("Camera","Smoothing",8f),2f,25f);
         fovBoost = Clamp(s.GetValue("Camera","SpeedFovBoost",12f),0f,25f);
         orbitRate = Clamp(s.GetValue("Cinematic","OrbitDegreesPerSecond",13f),2f,45f);
-        collision = s.GetValue("Camera","Collision",true); fade = s.GetValue("Camera","FadeTransition",true);
-        label = s.GetValue("HUD","CameraLabel",true); autoBars = s.GetValue("HUD","Letterbox",true);
-        hideHud = s.GetValue("HUD","HideInCinematic",true);
+        collision = s.GetValue("Camera","Collision",true); fade = s.GetValue("Camera","FadeTransition",false);
+        label = s.GetValue("HUD","CameraLabel",false); autoBars = s.GetValue("HUD","Letterbox",false);
+        hideHud = s.GetValue("HUD","HideInCinematic",false);
         Interval = 0;
         Tick += OnTick; KeyDown += OnKey; Aborted += delegate { SafeReset(); };
     }
@@ -75,7 +75,7 @@ public sealed class Dyza16Cinematic : Script
     }
     void Next()
     {
-        if(IsCinema(selected)) { Select(lastDrive); return; }
+        if(IsCinema(selected)) { Select(View.Stock); return; }
         if(selected==View.Bumper) { if(includeCinemaInCycle) StartCinema(); else Select(View.Stock); return; }
         Select((View)((int)selected+1));
     }
