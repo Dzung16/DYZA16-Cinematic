@@ -6,7 +6,7 @@ using GTA.Math;
 using GTA.Native;
 using Math = System.Math;
 
-// DYZA16 Cinematic Camera 2.0 -- SHVDN 3, no external menu dependency.
+// DYZA16 Cinematic Camera 2.1 -- SHVDN 3, no external menu dependency.
 public sealed class Dyza16Cinematic : Script
 {
     enum View { Stock, ChaseClose, ChaseFar, Cockpit, Hood, Bumper, RearLow, FrontLow, LeftRolling, RightRolling, HighFollow, Wheel, Orbit, Auto }
@@ -16,7 +16,7 @@ public sealed class Dyza16Cinematic : Script
     readonly Keys nextKey, cinemaKey, orbitKey, resetKey, hudKey;
     readonly bool replaceButton, collision, fade, label, autoBars;
     readonly int nextControl, cinematicControl, shotMs, switchMs;
-    readonly bool includeCinemaInCycle, exitShowcaseOnDrive, hideShowcaseHud;
+    readonly bool exitShowcaseOnDrive, hideShowcaseHud;
     View lastDrive = View.ChaseClose;
     bool showcaseAuto;
     long movingSince = -1;
@@ -35,7 +35,6 @@ public sealed class Dyza16Cinematic : Script
     {
         var s = ScriptSettings.Load("scripts\\Dyza16Cinematic.ini");
         nextKey = Key(s, "NextView", Keys.F6); cinemaKey = Key(s,"Cinematic",Keys.F7);
-        includeCinemaInCycle = s.GetValue("Controls","CinematicInCameraCycle",true);
         exitShowcaseOnDrive = s.GetValue("Cinematic","ExitShowcaseOnDrive",true);
         hideShowcaseHud = s.GetValue("HUD","HideInShowcase",true);
         orbitKey = Key(s,"Showcase",Keys.F8); resetKey = Key(s,"Reset",Keys.F9); hudKey = Key(s,"ToggleHUD",Keys.F10);
@@ -75,8 +74,8 @@ public sealed class Dyza16Cinematic : Script
     }
     void Next()
     {
-        if(IsCinema(selected)) { Select(View.Stock); return; }
-        if(selected==View.Bumper) { if(includeCinemaInCycle) StartCinema(); else Select(View.Stock); return; }
+        if(IsCinema(selected)) { Select(lastDrive); return; }
+        if(selected==View.Bumper) { Select(View.Stock); return; }
         Select((View)((int)selected+1));
     }
     void ToggleCinema() { if(IsCinema(selected)) Select(lastDrive); else StartCinema(); }
