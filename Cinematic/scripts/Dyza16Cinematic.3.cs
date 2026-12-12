@@ -6,16 +6,20 @@ using GTA.Math;
 using GTA.Native;
 using Math = System.Math;
 
-// DYZA16 Cinematic Camera 2.1 -- SHVDN 3, no external menu dependency.
+// DYZA16 Cinematic Camera 2.2 -- SHVDN 3, no external menu dependency.
 public sealed class Dyza16Cinematic : Script
 {
-    enum View { Stock, ChaseClose, ChaseFar, Cockpit, Hood, Bumper, RearLow, FrontLow, LeftRolling, RightRolling, HighFollow, Wheel, Orbit, Auto }
-    static readonly string[] Names = { "ORIGINAL", "CLOSE CHASE", "FAR CHASE", "COCKPIT", "HOOD", "BUMPER", "REAR LOW", "FRONT LOW", "LEFT ROLLING", "RIGHT ROLLING", "HIGH FOLLOW", "WHEEL DETAIL", "360 SHOWCASE", "AUTO CINEMATIC" };
-    static readonly View[] Shots = { View.RearLow, View.LeftRolling, View.FrontLow, View.RightRolling, View.HighFollow, View.Wheel, View.ChaseFar };
+    enum View { Stock, ChaseClose, ChaseFar, Cockpit, Hood, Bumper, RearLow, FrontLow, LeftRolling, RightRolling, HighFollow, Wheel, Orbit, Auto, Roadside }
+    static readonly string[] Names = { "ORIGINAL", "CLOSE CHASE", "FAR CHASE", "COCKPIT", "HOOD", "BUMPER", "REAR LOW", "FRONT LOW", "LEFT ROLLING", "RIGHT ROLLING", "HIGH FOLLOW", "WHEEL DETAIL", "360 SHOWCASE", "AUTO CINEMATIC", "ROADSIDE" };
+    static readonly View[] Shots = { View.Roadside, View.Wheel, View.RearLow, View.FrontLow, View.Roadside, View.LeftRolling, View.HighFollow, View.RightRolling };
     readonly Stopwatch clock = Stopwatch.StartNew();
     readonly Keys nextKey, cinemaKey, orbitKey, resetKey, hudKey;
     readonly bool replaceButton, collision, fade, label, autoBars;
-    readonly int nextControl, cinematicControl, shotMs, switchMs;
+    readonly int nextControl, cinematicControl, shotMs, switchMs, zoomMs;
+    bool zooming, nativeEase, roadsideValid;
+    long zoomAt, nativeEaseUntil;
+    Vector3 zoomFrom, zoomVehicle, zoomRotation, roadsidePosition;
+    float zoomFov;
     readonly bool exitShowcaseOnDrive, hideShowcaseHud;
     View lastDrive = View.ChaseClose;
     bool showcaseAuto;
@@ -43,6 +47,7 @@ public sealed class Dyza16Cinematic : Script
         cinematicControl = ClampInt(s.GetValue("Controls","CinematicControl",80),0,360);
         shotMs = ClampInt(s.GetValue("Cinematic","ShotMilliseconds",5500),1800,20000);
         switchMs = ClampInt(s.GetValue("Camera","SwitchMilliseconds",420),120,1000);
+        zoomMs = ClampInt(s.GetValue("Camera","ZoomMilliseconds",480),200,1200);
         smoothing = Clamp(s.GetValue("Camera","Smoothing",8f),2f,25f);
         fovBoost = Clamp(s.GetValue("Camera","SpeedFovBoost",12f),0f,25f);
         orbitRate = Clamp(s.GetValue("Cinematic","OrbitDegreesPerSecond",13f),2f,45f);
@@ -59,6 +64,8 @@ public sealed class Dyza16Cinematic : Script
     static Vector3 Unit(Vector3 v) { float l=Len(v); return l<0.0001f ? new Vector3(0,1,0) : v*(1f/l); }
     static Vector3 Mix(Vector3 a,Vector3 b,float t) { return a+(b-a)*t; }
     static float Mix(float a,float b,float t) { return a+(b-a)*t; }
+    static float Ease(float t) { t=Clamp(t,0,1); return t*t*(3f-2f*t); }
+    static float AngleMix(float a,float b,float t) { float d=((b-a+540f)%360f)-180f; return a+d*t; }
     static float Rad(float degrees) { return degrees*(float)Math.PI/180f; }
     static float Deg(double radians) { return (float)(radians*180.0/Math.PI); }
     static bool IsCinema(View v) { return (int)v>=(int)View.RearLow; }
@@ -98,17 +105,34 @@ public sealed class Dyza16Cinematic : Script
     }
     void Begin(View v)
     {
+        bool driving=!IsCinema(v) && !IsCinema(current) && !IsCinema(selected);
+        // Capture the camera actually rendered on screen, including native first person.
+        if(nativeEase) { ReleaseCamera(); }
+        zooming=false;
+        if(driving && v!=View.Stock && v!=View.Cockpit)
+        {
+            zoomFrom=Function.Call<Vector3>((Hash)0xA200EB1EE790F448UL);
+            zoomRotation=Function.Call<Vector3>((Hash)0x5B4E4C817FCC2DFBUL,2);
+            zoomFov=Clamp(Function.Call<float>((Hash)0x80EC114669DAEFF4UL),20f,100f);
+            zoomVehicle=Game.Player.Character.CurrentVehicle.Position;
+            zoomAt=Now; zooming=true;
+        }
         target=v; switchAt=Now; switching=true;
-        if(!fade || (cam!=0 && v!=View.Stock && v!=View.Cockpit && !IsCinema(selected))) { Commit(); switching=false; }
+        if(!fade || driving) { Commit(); switching=false; }
     }
     void Commit()
     {
         bool blend=cam!=0 && initialized && !IsCinema(selected) && !IsCinema(current) && target!=View.Stock && target!=View.Cockpit;
-        current=target; generation++; safeFraction=1; if(!blend) initialized=false;
+        bool nativeTarget=target==View.Stock || target==View.Cockpit;
+        bool nativeBlend=nativeTarget && !IsCinema(current) && !IsCinema(selected) && cam!=0;
+        current=target; generation++; safeFraction=1; roadsideValid=false; if(!blend || zooming) initialized=false;
         if(current==View.Stock || current==View.Cockpit)
         {
-            ReleaseCamera();
             if(savedModeValid) Function.Call(Hash.SET_FOLLOW_VEHICLE_CAM_VIEW_MODE,current==View.Cockpit?4:savedMode);
+            if(nativeBlend) {
+                Function.Call(Hash.RENDER_SCRIPT_CAMS,false,true,zoomMs,true,false);
+                nativeEase=true; nativeEaseUntil=Now+zoomMs+60;
+            } else ReleaseCamera();
             previousCockpit=current==View.Cockpit;
         }
         else
@@ -165,7 +189,9 @@ public sealed class Dyza16Cinematic : Script
             if(v.Speed>2.5f) { if(movingSince<0) movingSince=now; if(now-movingSince>350) Select(View.ChaseClose); }
             else movingSince=-1;
         }
-        if(selected==View.Auto && !switching && now-shotAt>=shotMs)
+        if(nativeEase && now>=nativeEaseUntil) ReleaseCamera();
+        int activeShotMs=current==View.Roadside ? ClampInt((int)(2600f-v.Speed*18f),1150,2600) : (current==View.Wheel?1600:shotMs);
+        if(selected==View.Auto && !switching && now-shotAt>=activeShotMs)
         { shotIndex=(shotIndex+1)%Shots.Length; shotAt=now; Begin(Shots[shotIndex]); }
         float opacity=0;
         if(switching)
@@ -204,6 +230,7 @@ public sealed class Dyza16Cinematic : Script
             case View.LeftRolling: a=new Vector3(-w-3f,front*.2f,low+.4f); b=new Vector3(0,0,center+.1f); lens=50; break;
             case View.RightRolling: a=new Vector3(w+3f,-rear*.25f,low+.4f); b=new Vector3(0,0,center+.1f); lens=50; break;
             case View.HighFollow: a=new Vector3(-w*1.6f,-rear-4f,top+3.5f); b=new Vector3(0,front*.5f,center); lens=55; break;
+            case View.Roadside: a=new Vector3((shotIndex%2==0?1f:-1f)*(w+7f),Math.Max(12f,speed*0.75f+8f),low+.5f); b=new Vector3(0,0,center+.15f); lens=33; break;
             case View.Wheel: a=new Vector3(w+1.35f,front*.65f,low+.08f); b=new Vector3(w*.65f,front*.3f,low+.22f); lens=62; break;
             default:
                 orbitAngle=(orbitAngle+orbitRate*dt)%360f;
@@ -212,16 +239,20 @@ public sealed class Dyza16Cinematic : Script
                 b=new Vector3(0,0,center+.1f); lens=47; break;
         }
         Vector3 desired=Offset(v,a), aim=Offset(v,b);
+        if(current==View.Roadside) {
+            if(!roadsideValid) { roadsidePosition=desired; roadsideValid=true; }
+            desired=roadsidePosition;
+        }
         Vector3 basePosition=v.Position;
         if(initialized)
         {
             Vector3 movement=basePosition-lastVehiclePosition;
-            if(Len(movement)<25f) { position+=movement; look+=movement; }
+            if(Len(movement)<25f) { if(current!=View.Roadside) position+=movement; look+=movement; }
             else initialized=false;
         }
         lastVehiclePosition=basePosition;
         // External cameras use world-up horizon and velocity-dependent follow lag.
-        lens+=fast*fovBoost*(outside?.8f:1f);
+        lens+=current==View.Roadside?0f:fast*fovBoost*(outside?.8f:1f);
         float gain=1f-(float)Math.Exp(-smoothing*dt*(outside?1f:2.5f));
         Vector3 anchor=Offset(v,new Vector3(0,0,top+.12f));
         DrainRay();
@@ -245,12 +276,20 @@ public sealed class Dyza16Cinematic : Script
         Vector3 d=look-position;
         float pitch=Deg(Math.Atan2(d.Z,Math.Sqrt(d.X*d.X+d.Y*d.Y)));
         float yaw=Deg(Math.Atan2(-d.X,d.Y));
+        Vector3 renderPosition=position; float renderFov=fov, renderRoll=roll;
+        if(zooming) {
+            float u=Clamp((Now-zoomAt)/(float)zoomMs,0,1), e=Ease(u);
+            renderPosition=Mix(zoomFrom+(basePosition-zoomVehicle),position,e);
+            pitch=AngleMix(zoomRotation.X,pitch,e); yaw=AngleMix(zoomRotation.Z,yaw,e); renderRoll=AngleMix(zoomRotation.Y,roll,e);
+            renderFov=Clamp(Mix(zoomFov,fov,e)-4f*(float)Math.Sin(Math.PI*u),25f,100f);
+            if(u>=1f) zooming=false;
+        }
         bool create=cam==0;
         if(create) cam=Function.Call<int>(Hash.CREATE_CAM,"DEFAULT_SCRIPTED_CAMERA",true);
         if(cam==0) throw new InvalidOperationException("CREATE_CAM failed");
-        Function.Call(Hash.SET_CAM_COORD,cam,position.X,position.Y,position.Z);
-        Function.Call(Hash.SET_CAM_ROT,cam,pitch,roll,yaw,2);
-        Function.Call(Hash.SET_CAM_FOV,cam,fov);
+        Function.Call(Hash.SET_CAM_COORD,cam,renderPosition.X,renderPosition.Y,renderPosition.Z);
+        Function.Call(Hash.SET_CAM_ROT,cam,pitch,renderRoll,yaw,2);
+        Function.Call(Hash.SET_CAM_FOV,cam,renderFov);
         if(create) { Function.Call(Hash.SET_CAM_ACTIVE,cam,true); Function.Call(Hash.RENDER_SCRIPT_CAMS,true,false,0,true,false); }
     }
     void DrainRay()
@@ -273,15 +312,16 @@ public sealed class Dyza16Cinematic : Script
     static Vector3 Offset(Vehicle v,Vector3 p) { return Function.Call<Vector3>(Hash.GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS,v.Handle,p.X,p.Y,p.Z); }
     void ReleaseCamera()
     {
+        bool wasEasing=nativeEase; nativeEase=false;
         if(cam==0) return;
         int handle=cam; cam=0;
-        try { Function.Call(Hash.RENDER_SCRIPT_CAMS,false,false,0,true,false); } finally { Function.Call(Hash.DESTROY_CAM,handle,false); }
+        try { if(!wasEasing) Function.Call(Hash.RENDER_SCRIPT_CAMS,false,false,0,true,false); } finally { Function.Call(Hash.DESTROY_CAM,handle,false); }
     }
     void SafeReset()
     {
         try { ReleaseCamera(); } catch { }
         if(savedModeValid && (previousCockpit || current!=View.Stock)) { try { Function.Call(Hash.SET_FOLLOW_VEHICLE_CAM_VIEW_MODE,savedMode); } catch { } }
-        selected=current=target=View.Stock; switching=false; initialized=false; previousCockpit=false;
+        selected=current=target=View.Stock; switching=false; zooming=false; roadsideValid=false; initialized=false; previousCockpit=false;
         savedModeValid=false; vehicle=0; generation++; showUntil=0; previousNext=previousCinema=false;
         safeFraction=1f; lastDrive=View.ChaseClose; showcaseAuto=false; movingSince=-1;
         try { DrainRay(); } catch { ray=0; }
