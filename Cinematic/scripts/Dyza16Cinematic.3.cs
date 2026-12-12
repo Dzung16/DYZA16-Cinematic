@@ -4,8 +4,9 @@ using System.Windows.Forms;
 using GTA;
 using GTA.Math;
 using GTA.Native;
+using Math = System.Math;
 
-// DYZA16 Cinematic Camera 1.0 -- SHVDN 3, no external menu dependency.
+// DYZA16 Cinematic Camera 2.0 -- SHVDN 3, no external menu dependency.
 public sealed class Dyza16Cinematic : Script
 {
     enum View { Stock, ChaseClose, ChaseFar, Cockpit, Hood, Bumper, RearLow, FrontLow, LeftRolling, RightRolling, HighFollow, Wheel, Orbit, Auto }
@@ -14,9 +15,11 @@ public sealed class Dyza16Cinematic : Script
     readonly Stopwatch clock = Stopwatch.StartNew();
     readonly Keys nextKey, cinemaKey, orbitKey, resetKey, hudKey;
     readonly bool replaceButton, collision, fade, label, autoBars;
-    readonly int nextControl, cinematicControl, shotMs, switchMs, holdMs;
-    long nextPressedAt, cinemaPressedAt;
-    bool nextArmed, cinemaArmed;
+    readonly int nextControl, cinematicControl, shotMs, switchMs;
+    readonly bool includeCinemaInCycle, exitShowcaseOnDrive, hideShowcaseHud;
+    View lastDrive = View.ChaseClose;
+    bool showcaseAuto;
+    long movingSince = -1;
     readonly float smoothing, fovBoost, orbitRate;
     bool hideHud, faulted, savedModeValid, initialized, previousNext, previousCinema;
     int vehicle, savedMode, cam, ray, rayGeneration, generation, shotIndex;
@@ -32,7 +35,9 @@ public sealed class Dyza16Cinematic : Script
     {
         var s = ScriptSettings.Load("scripts\\Dyza16Cinematic.ini");
         nextKey = Key(s, "NextView", Keys.F6); cinemaKey = Key(s,"Cinematic",Keys.F7);
-        holdMs = ClampInt(s.GetValue("Controls","HoldMilliseconds",650),350,1500);
+        includeCinemaInCycle = s.GetValue("Controls","CinematicInCameraCycle",true);
+        exitShowcaseOnDrive = s.GetValue("Cinematic","ExitShowcaseOnDrive",true);
+        hideShowcaseHud = s.GetValue("HUD","HideInShowcase",true);
         orbitKey = Key(s,"Showcase",Keys.F8); resetKey = Key(s,"Reset",Keys.F9); hudKey = Key(s,"ToggleHUD",Keys.F10);
         replaceButton = s.GetValue("Controls","ReplaceNativeCamera",true);
         nextControl = ClampInt(s.GetValue("Controls","NextControl",0),0,360);
@@ -63,27 +68,44 @@ public sealed class Dyza16Cinematic : Script
     {
         if (faulted || vehicle==0 || e.KeyCode==Keys.None || Now-lastInput<180) return;
         if(e.KeyCode==nextKey) Next();
-        else if(e.KeyCode==cinemaKey) Select(IsCinema(selected)?View.Stock:View.Auto);
+        else if(e.KeyCode==cinemaKey) ToggleCinema();
         else if(e.KeyCode==orbitKey) Select(selected==View.Orbit?View.Stock:View.Orbit);
         else if(e.KeyCode==resetKey) { SafeReset(); lastInput=Now; }
         else if(e.KeyCode==hudKey) { hideHud=!hideHud; lastInput=Now; }
     }
-    void Next() { Select((int)selected >= (int)View.Bumper ? View.Stock : (View)((int)selected+1)); }
+    void Next()
+    {
+        if(IsCinema(selected)) { Select(lastDrive); return; }
+        if(selected==View.Bumper) { if(includeCinemaInCycle) StartCinema(); else Select(View.Stock); return; }
+        Select((View)((int)selected+1));
+    }
+    void ToggleCinema() { if(IsCinema(selected)) Select(lastDrive); else StartCinema(); }
+    void StartCinema()
+    {
+        Vehicle v=Game.Player.Character.CurrentVehicle;
+        bool stationary=v!=null && v.Exists() && v.Speed<1.0f;
+        Select(stationary?View.Orbit:View.Auto);
+        showcaseAuto=stationary;
+    }
     void Select(View v)
     {
         if (vehicle==0) return;
-        lastInput=Now; selected=v; showUntil=Now+1900;
+        lastInput=Now; selected=v; showUntil=Now+750;
+        showcaseAuto=false; movingSince=-1;
+        if(!IsCinema(v)) lastDrive=v;
+        if(v==View.Orbit) orbitAngle=0f;
         if(v==View.Auto) { shotIndex=0; shotAt=Now; Begin(Shots[0]); }
         else Begin(v);
     }
     void Begin(View v)
     {
         target=v; switchAt=Now; switching=true;
-        if(!fade) Commit();
+        if(!fade || (cam!=0 && v!=View.Stock && v!=View.Cockpit && !IsCinema(selected))) { Commit(); switching=false; }
     }
     void Commit()
     {
-        current=target; generation++; safeFraction=1; initialized=false;
+        bool blend=cam!=0 && initialized && !IsCinema(selected) && !IsCinema(current) && target!=View.Stock && target!=View.Cockpit;
+        current=target; generation++; safeFraction=1; if(!blend) initialized=false;
         if(current==View.Stock || current==View.Cockpit)
         {
             ReleaseCamera();
@@ -131,20 +153,18 @@ public sealed class Dyza16Cinematic : Script
             Function.Call(Hash.DISABLE_CONTROL_ACTION,0,cinematicControl,true);
             bool n=Function.Call<bool>(Hash.IS_DISABLED_CONTROL_PRESSED,0,nextControl);
             bool c=Function.Call<bool>(Hash.IS_DISABLED_CONTROL_PRESSED,0,cinematicControl);
-            if(n && !previousNext) { nextPressedAt=now; nextArmed=true; }
-            if(c && !previousCinema) { cinemaPressedAt=now; cinemaArmed=true; }
-            if(!n && previousNext && nextArmed) {
-                nextArmed=false;
-                if(now-lastInput>=180) { if(now-nextPressedAt>=holdMs) Select(View.Stock); else Next(); }
-            }
-            if(!c && previousCinema && cinemaArmed) {
-                cinemaArmed=false;
-                if(now-lastInput>=180) {
-                    if(now-cinemaPressedAt>=holdMs) Select(selected==View.Orbit?View.Stock:View.Orbit);
-                    else Select(IsCinema(selected)?View.Stock:View.Auto);
-                }
+            bool nextTap=(n&&!previousNext) || Function.Call<bool>(Hash.IS_DISABLED_CONTROL_JUST_PRESSED,0,nextControl);
+            bool cinemaTap=(c&&!previousCinema) || Function.Call<bool>(Hash.IS_DISABLED_CONTROL_JUST_PRESSED,0,cinematicControl);
+            if(now-lastInput>=220) {
+                if(nextTap) Next();
+                else if(cinemaTap) ToggleCinema();
             }
             previousNext=n; previousCinema=c;
+        }
+        if(selected==View.Orbit && showcaseAuto && exitShowcaseOnDrive)
+        {
+            if(v.Speed>2.5f) { if(movingSince<0) movingSince=now; if(now-movingSince>350) Select(View.ChaseClose); }
+            else movingSince=-1;
         }
         if(selected==View.Auto && !switching && now-shotAt>=shotMs)
         { shotIndex=(shotIndex+1)%Shots.Length; shotAt=now; Begin(Shots[shotIndex]); }
@@ -159,7 +179,7 @@ public sealed class Dyza16Cinematic : Script
         if(current!=View.Stock && current!=View.Cockpit) Render(v,dt);
         else DrainRay();
         bool cinematicActive=IsCinema(selected);
-        bool clean=cinematicActive && hideHud;
+        bool clean=(selected==View.Orbit && hideShowcaseHud) || (cinematicActive && hideHud);
         if(clean) Function.Call(Hash.HIDE_HUD_AND_RADAR_THIS_FRAME);
         if(cinematicActive&&autoBars) { Rect(.5f,.036f,1f,.072f,0,0,0,255); Rect(.5f,.964f,1f,.072f,0,0,0,255); }
         if(label&&now<showUntil) DrawLabel(now);
@@ -176,10 +196,10 @@ public sealed class Dyza16Cinematic : Script
         bool outside=true;
         switch(current)
         {
-            case View.ChaseClose: a=new Vector3(0,-rear-2.1f-fast*.7f,top+.65f); b=new Vector3(0,front*.35f,center+.45f); lens=59; break;
-            case View.ChaseFar: a=new Vector3(0,-rear-4.8f-fast*1.3f,top+1.65f); b=new Vector3(0,front*.5f,center+.2f); lens=64; break;
-            case View.Hood: a=new Vector3(0,front*.56f,top*.75f+.12f); b=a+new Vector3(0,35f,-.25f); lens=67; outside=false; break;
-            case View.Bumper: a=new Vector3(0,front+.18f,low+.3f); b=a+new Vector3(0,35f,.5f); lens=72; outside=false; break;
+            case View.ChaseClose: a=new Vector3(0,-rear-2.7f-fast*.9f,top+.85f); b=new Vector3(0,front*.48f,center+.35f); lens=62; break;
+            case View.ChaseFar: a=new Vector3(0,-rear-5.3f-fast*1.5f,top+1.65f); b=new Vector3(0,front*.65f,center+.20f); lens=65; break;
+            case View.Hood: a=new Vector3(0,front*.48f,center+top*.38f+.10f); b=a+new Vector3(0,35f,-.25f); lens=67; outside=false; break;
+            case View.Bumper: a=new Vector3(0,front+.18f,min.Z+.45f); b=a+new Vector3(0,35f,.5f); lens=72; outside=false; break;
             case View.RearLow: a=new Vector3(w*.55f,-rear-2.6f,low+.18f); b=new Vector3(0,.1f,center+.15f); lens=47; break;
             case View.FrontLow: a=new Vector3(-w*.65f,front+3.1f,low+.25f); b=new Vector3(0,0,center+.15f); lens=48; break;
             case View.LeftRolling: a=new Vector3(-w-3f,front*.2f,low+.4f); b=new Vector3(0,0,center+.1f); lens=50; break;
@@ -188,8 +208,8 @@ public sealed class Dyza16Cinematic : Script
             case View.Wheel: a=new Vector3(w+1.35f,front*.65f,low+.08f); b=new Vector3(w*.65f,front*.3f,low+.22f); lens=62; break;
             default:
                 orbitAngle=(orbitAngle+orbitRate*dt)%360f;
-                float r=Math.Max(front+rear,2f)*.68f+2.25f;
-                a=new Vector3((float)Math.Sin(Rad(orbitAngle))*r,(float)Math.Cos(Rad(orbitAngle))*r,top+.25f+(float)Math.Sin(Rad(orbitAngle*.5f))*.65f);
+                float r=Math.Max(front+rear,2f)*.74f+2.05f;
+                a=new Vector3((float)Math.Sin(Rad(orbitAngle))*r,(float)Math.Cos(Rad(orbitAngle))*r,center+.55f+(float)Math.Sin(Rad(orbitAngle*.5f))*.22f);
                 b=new Vector3(0,0,center+.1f); lens=47; break;
         }
         Vector3 desired=Offset(v,a), aim=Offset(v,b);
@@ -263,8 +283,8 @@ public sealed class Dyza16Cinematic : Script
         try { ReleaseCamera(); } catch { }
         if(savedModeValid && (previousCockpit || current!=View.Stock)) { try { Function.Call(Hash.SET_FOLLOW_VEHICLE_CAM_VIEW_MODE,savedMode); } catch { } }
         selected=current=target=View.Stock; switching=false; initialized=false; previousCockpit=false;
-        savedModeValid=false; vehicle=0; generation++; showUntil=0; previousNext=previousCinema=false; nextArmed=cinemaArmed=false;
-        safeFraction=1f;
+        savedModeValid=false; vehicle=0; generation++; showUntil=0; previousNext=previousCinema=false;
+        safeFraction=1f; lastDrive=View.ChaseClose; showcaseAuto=false; movingSince=-1;
         try { DrainRay(); } catch { ray=0; }
     }
     static void Rect(float x,float y,float width,float height,int r,int g,int b,int alpha) { Function.Call(Hash.DRAW_RECT,x,y,width,height,r,g,b,ClampInt(alpha,0,255)); }
